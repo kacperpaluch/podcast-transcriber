@@ -2,7 +2,7 @@ name: podcast
 
 services:
   podcast:
-    image: kpa90/podcast-transcriber:latest
+    image: ghcr.io/kacperpaluch/podcast-transcriber:latest
     container_name: podcast
     restart: unless-stopped
     ports:

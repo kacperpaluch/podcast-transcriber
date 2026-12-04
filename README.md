@@ -1,6 +1,6 @@
 # Podcast Transcriber
 
-[![Docker Hub](https://img.shields.io/docker/pulls/kpa90/podcast-transcriber?logo=docker&label=Docker%20Hub)](https://hub.docker.com/r/kpa90/podcast-transcriber)
+[![image](https://github.com/kacperpaluch/podcast-transcriber/actions/workflows/image.yml/badge.svg)](https://github.com/kacperpaluch/podcast-transcriber/actions/workflows/image.yml)
 
 Lokalna transkrypcja podcastów dla n8n. Przyjmuje URL pliku audio, transkrybuje
 go na CPU (faster-whisper) i odsyła gotowy tekst na webhook.
@@ -160,8 +160,5 @@ docker build -t podcast:dev .
 docker run --rm -v "$PWD/test_app.py:/app/test_app.py:ro" podcast:dev python test_app.py
 ```
 
-Publikacja obrazu (multi-arch, `latest` + tag z SHA do rollbacku):
-
-```bash
-./build-push.sh
-```
+Obraz `ghcr.io/kacperpaluch/podcast-transcriber` (`linux/amd64` i `linux/arm64`, `latest` + tag z krótkim SHA do rollbacku)
+buduje GitHub Actions po każdym pushu na `main`, gdy `test_app.py` przejdzie w obrazie (`.github/workflows/image.yml`).
