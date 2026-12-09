@@ -3,20 +3,21 @@
 [![image](https://github.com/kacperpaluch/podcast-transcriber/actions/workflows/image.yml/badge.svg)](https://github.com/kacperpaluch/podcast-transcriber/actions/workflows/image.yml)
 
 Lokalna transkrypcja podcastów dla n8n. Przyjmuje URL pliku audio, transkrybuje
-go na CPU (faster-whisper) i odsyła gotowy tekst na webhook.
+go na CPU (Cohere Transcribe 2 przez [CrispASR](https://github.com/CrispStrobe/CrispASR))
+i odsyła gotowy tekst na webhook.
 
 Cała aplikacja to **jeden plik, jeden kontener, jeden proces** — kolejka, API
 i model w środku. RSS, podsumowania i powiadomienia zostają po stronie n8n.
 
 ```
-n8n → POST /api/transcribe → kolejka SQLite → whisper → webhook z transkryptem → n8n
+n8n → POST /api/transcribe → kolejka SQLite → CrispASR → webhook z transkryptem → n8n
 ```
 
 ## Wymagania
 
 - Docker z Compose v2
 - x86_64 lub ARM64, **4+ rdzenie**, ~2 GB wolnego RAM na czas transkrypcji
-- ~2 GB miejsca na model (pobiera się sam przy pierwszym uruchomieniu)
+- ~1,5 GB miejsca na model (pobiera się sam przy pierwszym zadaniu)
 
 ## Uruchomienie
 
@@ -39,9 +40,7 @@ Wszystko przez zmienne środowiskowe w `compose.yaml`:
 | Zmienna | Domyślnie | Opis |
 |---|---|---|
 | `WEBHOOK_URL` | — | Adres, na który leci gotowy transkrypt. Pusty = tylko zapis do bazy. |
-| `MODEL` | `large-v3-turbo` | Model faster-whisper. Do polskiego sensowne są `large-v3-turbo`, `large-v3`, `medium` i `small`; warianty `*.en` i `distil-*` znają tylko angielski. Wybór uzasadnia [BENCHMARKS.md](BENCHMARKS.md). Nazwa, której nie da się załadować, nie blokuje kolejki: wtedy działa `large-v3-turbo`, a UI pokazuje ostrzeżenie. |
-| `CPU_THREADS` | `4` | Wątki CTranslate2 i limit rdzeni. Zwiększanie **nie przyspiesza** — patrz [BENCHMARKS.md](BENCHMARKS.md). |
-| `IDLE_UNLOAD_SECS` | `300` | Po tylu sekundach pustej kolejki model jest zwalniany z RAM. |
+| `CPU_THREADS` | `4` | Wątki CrispASR. Zwiększanie **nie przyspiesza** — patrz [BENCHMARKS.md](BENCHMARKS.md). |
 | `MAX_ATTEMPTS` | `3` | Ochrona przed pętlą restartów: jeśli zadanie tyle razy **ubiło cały proces** (np. przez OOM), dostaje status `error` zamiast wracać do kolejki. Zwykły wyjątek w trakcie transkrypcji kończy zadanie błędem od razu. |
 | `MAX_AUDIO_MB` | `1000` | Limit rozmiaru pobieranego pliku. Przekroczenie przerywa pobieranie. |
 | `WEBHOOK_MAX_ATTEMPTS` | `10` | Ile razy próbować dostarczyć webhook, zanim aplikacja odpuści. |
@@ -73,11 +72,12 @@ Wyjątek: zadanie ze statusem `error` zgłoszone ponownie wraca do kolejki.
 ### `GET /api/jobs/{job_id}`
 
 Zwraca wiersz zadania: `status` (`queued`, `running`, `done`, `error`),
-`progress_seconds`, `duration_seconds`, `transcript`, `error`.
+`duration_seconds`, `transcript`, `error`. `progress_seconds` zostaje w odpowiedzi,
+ale zawsze ma `0`: CrispASR oddaje tekst dopiero na końcu.
 
 ### `GET /`
 
-Podgląd: bieżąca transkrypcja z postępem, kolejka i 50 ostatnich zakończonych
+Podgląd: bieżąca transkrypcja z długością nagrania, kolejka i 50 ostatnich zakończonych
 zadań. Odświeża się sama co 5 s.
 
 ### `GET /jobs/{job_id}`
@@ -131,8 +131,12 @@ audio, transkrybuje i wysyła webhook. Sekwencyjność nie jest ustawieniem, tyl
 konsekwencją jednego wątku — dzięki temu zużycie RAM jest stałe niezależnie od
 tego, ile odcinków czeka w kolejce.
 
-Model ładuje się przy pierwszym zadaniu i jest zwalniany po `IDLE_UNLOAD_SECS`
-bezczynności. Bezczynna aplikacja zajmuje ~100 MB, w trakcie pracy ~1,4 GB.
+Transkrypcję robi binarka CrispASR z modelem Cohere Transcribe 2 (GGUF Q5_K,
+tryb `clean` bez powtórzeń mówcy), uruchamiana osobno dla każdego zadania.
+Model nie siedzi w RAM między zadaniami: bezczynna aplikacja zajmuje ~100 MB,
+w trakcie pracy ~2,2 GB. Plik modelu pobiera się sam do `models/` przy pierwszym
+zadaniu. Język bierze się z pola `language` zadania, a bez niego model wykrywa
+go sam (pole zostaje wtedy puste w odpowiedzi i webhooku).
 
 Pobrany plik jest kasowany zawsze — także gdy pobieranie zerwie się w połowie
 albo transkrypcja rzuci wyjątkiem.
@@ -143,15 +147,13 @@ OOM), ląduje jako `error` zamiast restartować aplikację w nieskończoność.
 
 ## Wydajność
 
-Na AMD Ryzen 5 7530U (6C/12T) z modelem `large-v3-turbo`: **~2,7× realtime**,
-czyli godzinny odcinek w ~21 minut, przy ~1,4 GB RAM.
+Na AMD Ryzen 5 7530U (6C/12T): **~4,7× realtime**, czyli godzinny odcinek
+w ~13 minut, przy ~2,2 GB RAM. Poprzedni silnik (whisper `large-v3-turbo`)
+robił ~2,5–2,7× i gorzej radził sobie z nazwami własnymi.
 
-Przetestowano osiem konfiguracji i cztery alternatywne silniki (Parakeet TDT,
-Qwen3-ASR, whisper `medium`/`small`) — komplet pomiarów wraz z porównaniem
-jakości polskich transkrypcji jest w [BENCHMARKS.md](BENCHMARKS.md).
-Najkrótsze streszczenie: **nic nie pobiło `large-v3-turbo`**, a dokręcanie
-liczby wątków, batchingu czy `beam_size` nie daje nic, bo wąskim gardłem jest
-przepustowość pamięci.
+Komplet pomiarów (whisper, Parakeet TDT, Qwen3-ASR, Cohere Transcribe 2 przez
+`transformers` i CrispASR) wraz z porównaniem jakości polskich transkrypcji jest
+w [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Rozwój
 

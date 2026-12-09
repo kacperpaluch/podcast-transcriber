@@ -29,6 +29,11 @@ Parakeet jest przetestowany, ale nie ma go już w aplikacji — obsługę usuni�
 przy uproszczeniu do jednego pliku (patrz uwaga na końcu sekcji o jakości).
 Prościej odpalić go jednorazowo osobno, niż przywracać drugi silnik.
 
+> **Decyzja 09.12.2026 — zastępuje powyższą:** aplikacja używa Cohere Transcribe 2
+> przez CrispASR (GGUF Q5_K, tryb `clean`, 4 wątki). Pełny odcinek 1,8× szybciej
+> od turbo (4,66× vs 2,54×) przy 2,2 GB RAM i z lepszymi nazwami własnymi —
+> patrz sekcja „Cohere Transcribe 2”. faster-whisper usunięty z obrazu.
+
 ## Sprzęt
 
 | | stary | nowy |
@@ -36,7 +41,7 @@ Prościej odpalić go jednorazowo osobno, niż przywracać drugi silnik.
 | Maszyna | Raspberry Pi 5 | Geekom (`geekom`) |
 | CPU | ARM Cortex-A76, 4 rdzenie | AMD Ryzen 5 7530U, 6C/12T, do 4,55 GHz |
 | Instrukcje | NEON | AVX2, FMA (brak AVX-512) |
-| RAM | 8 GB | 14,5 GB |
+| RAM | 8 GB | 14,5 GB (w grudniu 2026: 30 GB) |
 | GPU | brak | Radeon iGPU (bez CUDA — nieużywane) |
 | OS | Raspberry Pi OS arm64 | Ubuntu 26.04, Docker 29.8 |
 
@@ -143,19 +148,66 @@ Niezależnie od prędkości dyskwalifikuje go jakość wyjścia przez `llama-mtm
   Strachotą", zmyślone „Damiel" zamiast „Damian"
 - wyjście zawiera preambułę `language Polish<asr_text>`, wymagałoby parsowania
 
-### Cohere Transcribe 2B — jedyny kandydat na poprawę jakości
+### Cohere Transcribe 2 — przetestowany 09.12.2026
 
-Nie testowany, ale **nie odrzucony**. Architektonicznie pasuje: duży enkoder
-Conformer + lekki dekoder Transformer, czyli ten sam pomysł co `large-v3-turbo`
-(przeciwieństwo Qwena). Polski jest jednym z 14 wspieranych języków, interpunkcja
-domyślnie włączona, istnieją buildy ONNX int8/q4 (`onnx-community/cohere-transcribe-03-2026-ONNX`).
+**Wynik: przez CrispASR (GGUF Q5_K) jest 1,8× szybszy od turbo przy podobnym
+RAM i lepszych nazwach własnych.** Przez `transformers` nie nadaje się na ten serwer.
 
-Przeciw: 2 mld parametrów wobec 809 mln w turbo (~2,5× więcej wag do przepchnięcia
-przez pamięć, czyli prawdopodobnie wolniej), model gated na HF, brak gotowego
-kontenera z API — trzeba napisać runner na `optimum`/`onnxruntime`.
+Model: `CohereLabs/cohere-transcribe-2.0` (2,15 mld parametrów, Apache 2.0, już
+nie gated). Enkoder FastConformer + lekki dekoder, polski wśród 14 języków.
+Długie audio tnie sam na kawałki ~35 s w cichych miejscach. Producent zaleca
+**nie** dawać przed nim VAD (gorszy WER i wolniej).
 
-**Kiedy wrócić:** gdyby whisper zaczął gubić nazwy własne. Dziś nie ma po co —
-turbo rozpoznał poprawnie wszystkie nazwiska, nazwę ośrodka i tytuł czasopisma.
+Materiał: odcinki OSW z pigeon-pod, bo oryginalnego odcinka z „Kaukazem” nie ma
+już na serwerze. Fragmenty 120 s: początek „Czy Bałtyk jest bezpieczny” oraz
+„Kto po Łukaszence? Kto może rządzić Białorusią po jego śmierci”. Pełny odcinek:
+„Czy Bałtyk jest bezpieczny”, 1937 s. Turbo puszczony na tym samym audio jako kontrola.
+
+**Pełny odcinek (32 min):**
+
+| Silnik | Czas | Prędkość | Szczyt RAM |
+|---|---|---|---|
+| whisper `large-v3-turbo`, 4 wątki (kontrola) | 12 min 43 s | 2,54× | 2,86 GB |
+| **Cohere GGUF Q5_K, CrispASR, 4 wątki, `clean`** | **6 min 55 s** | **4,66×** (z ładowaniem modelu) | **2,23 GB** |
+
+**Fragment 120 s** (porównuj tylko w tej tabeli; czas ładowania wykluczony,
+poza CrispASR, gdzie liczony jest cały proces):
+
+| Wariant | Prędkość | RAM | Werdykt |
+|---|---|---|---|
+| whisper `large-v3-turbo`, 4 wątki (kontrola) | 2,11–2,28× | 1,7 GB | punkt odniesienia |
+| transformers fp32, 4 wątki | 2,36–2,43× | 13,6 GB | ❌ tempo turbo, 8× więcej RAM |
+| transformers fp32, 8 wątków | 2,75–2,81× | 13,6 GB | ❌ jw. |
+| transformers bf16, 4 wątki | 0,41× | 4,8 GB | ❌ Zen 3 nie ma sprzętowego bf16 |
+| transformers + `quantize_dynamic` int8 | 4,39–4,55× | 4,2 GB (szczyt 22 GB) | ❌ bełkot: „Aleksandrą Kaszelka”, „biało rusiał” |
+| CrispASR GGUF Q8_0, 4 / 8 wątków | ~4,1–4,5× | 4,35 GB | ✅ tekst jak fp32 |
+| **CrispASR GGUF Q5_K, 4 / 8 wątków** | **~4,5–4,7×** | **1,85 GB** | ✅ tekst jak fp32, najmniej RAM |
+
+Więcej wątków nie pomaga, tak jak u whispera. Q5_K = Q8_0 = fp32 co do słowa
+na fragmencie z nazwiskami (poza końcem obciętym w pół wyrazu).
+
+**Jakość względem turbo:**
+
+| Turbo | Cohere |
+|---|---|
+| „w Kwaipedzie” | ✅ „w Kłajpedzie” |
+| „naftoport” | ✅ „Naftoport” |
+| „Skrambul”, „pardyżurnych” | ✅ „Alpha Scramble”, „par dyżurnych” |
+| „Wydróżniał się” | ✅ „Wyróżniał się” |
+| ✅ „postradzieckiej” | „posadzieckiej” |
+| „Kamil Kusiński” | „Kamil Kusiński” — oba źle (raczej Kłysiński) |
+
+- **Tryb `clean`** (`--transcript-mode clean`) usuwa powtórzenia mówcy („rządy
+  rządy”, „który który”), bez kosztu prędkości. Dla podsumowań LLM lepszy niż
+  domyślny `verbatim`.
+- **Wada:** fałszywe kropki na szwach kawałków 35 s, np. „No a w przypadku.
+  Polski wystarczy…”. `clean` ich nie usuwa. Dla LLM-a nieszkodliwe, w UI widać.
+- Interpunkcja bogatsza niż u turbo (dwukropki, myślniki).
+
+**Co by kosztowała integracja:** CrispASR to MIT, aktywnie rozwijany, z gotową
+binarką na Linuxa CPU (AVX2). Zamiast `faster-whisper` w obrazie byłaby binarka
+i plik GGUF 1,5 GB. `transcribe()` straciłby segmenty z czasami, więc postęp
+w UI i podział na akapity trzeba by oprzeć na czymś innym.
 
 ### Modele whispera — `medium` jest zdominowany
 
@@ -213,9 +265,10 @@ przekręcone nazwiska widać w każdym podsumowaniu. Dlatego domyślnym modelem
 zostaje `large-v3-turbo`. Parakeet ma sens przy nadrabianiu zaległego archiwum,
 gdzie liczy się przepustowość, a nie precyzja nazwisk.
 
-> **Uwaga:** od uproszczenia aplikacji (wrzesień 2026) obsługiwany jest wyłącznie
-> `large-v3-turbo` przez `faster-whisper`. Parakeet, Qwen i tryb `prepare` zostały
-> usunięte z kodu — pomiary poniżej zostają jako uzasadnienie tej decyzji.
+> **Uwaga:** od uproszczenia aplikacji (wrzesień 2026) do grudnia 2026 obsługiwany był
+> wyłącznie `large-v3-turbo` przez `faster-whisper`; od 09.12.2026 jedynym silnikiem
+> jest Cohere Transcribe 2 przez CrispASR. Parakeet, Qwen i tryb `prepare` zostały
+> usunięte z kodu — pomiary zostają jako uzasadnienie tych decyzji.
 
 ## Do przetestowania
 
@@ -223,8 +276,7 @@ gdzie liczy się przepustowość, a nie precyzja nazwisk.
 |---|---|---|
 | — | wszystko z tej listy zostało sprawdzone | — |
 
-Jedyny otwarty kandydat to **Cohere Transcribe 2B** — opisany niżej, wart powrotu
-tylko wtedy, gdyby whisper zaczął gubić nazwy własne.
+Cohere Transcribe 2 przetestowany 09.12.2026 i wdrożony — patrz sekcja wyżej.
 
 ## Odrzucone bez testu
 

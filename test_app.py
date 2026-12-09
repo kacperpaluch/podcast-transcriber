@@ -160,13 +160,13 @@ with app.db() as c:
     c.execute("INSERT INTO jobs(audio_url,guid,episode_title,status,transcript,webhook_ok,"
               "created_at) VALUES('javascript:alert(1)','u1','<b>x</b>','done','a\nb',1,"
               "datetime('now'))")
-    c.execute("INSERT INTO jobs(audio_url,guid,status,duration_seconds,progress_seconds) "
-              "VALUES('http://x/odc%201.mp3','u2','running',3600,900)")
+    c.execute("INSERT INTO jobs(audio_url,guid,status,duration_seconds) "
+              "VALUES('http://x/odc%201.mp3','u2','running',3600)")
     ui = c.execute("SELECT id FROM jobs WHERE guid='u1'").fetchone()[0]
     run = c.execute("SELECT id FROM jobs WHERE guid='u2'").fetchone()[0]
 home = app.index().body.decode()
 assert "&lt;b&gt;x&lt;/b&gt;" in home and "<b>x</b>" not in home
-assert "odc 1.mp3" in home and "25%" in home, "brak tytulu = nazwa pliku; postep w %"
+assert "odc 1.mp3" in home and "nagrania 1 h 00 min" in home, "brak tytulu = nazwa pliku; dlugosc"
 detail = app.job_page(ui).body.decode()
 assert "javascript:" not in detail and "<p>a b</p>" in detail
 assert "data-live" in app.job_page(run).body.decode()
@@ -186,18 +186,21 @@ with app.db() as c:
                   (ui,)).fetchone()
 assert tuple(r) == (0, 0, 0, None), dict(r)
 
-# Literowka w MODEL laduje model domyslny zamiast blokowac kolejke.
-import faster_whisper
-class FakeModel:
-    def __init__(self, name, **kw):
-        if name != app.DEFAULT_MODEL:
-            raise ValueError("Invalid model size")
-        self.name = name
-faster_whisper.WhisperModel, app.MODEL = FakeModel, "large-v3-trubo"
-assert app.load_model().name == app.DEFAULT_MODEL
-assert "MODEL=large-v3-trubo" in app.model_note and "MODEL=large-v3-trubo" in app.index().body.decode()
-app.MODEL = app.DEFAULT_MODEL
-app.load_model()
-assert app.model_note == ""
+# Transkrypcja: wyjscie CrispASR dzielone na zdania, blad binarki konczy zadanie bledem.
+import stat
+fake = os.path.join(tempfile.mkdtemp(), "crispasr")
+def fake_bin(body):
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+app.CRISPASR = fake
+fake_bin('echo "Pierwsze zdanie. Czy drugie? Tak!"')
+assert app.transcribe(audio, ui, "pl") == "Pierwsze zdanie.\nCzy drugie?\nTak!"
+fake_bin('echo "model not found" >&2; exit 3')
+try:
+    app.transcribe(audio, ui, None)
+    raise AssertionError("blad crispasr musi przerwac zadanie")
+except RuntimeError as e:
+    assert "model not found" in str(e)
 
 print("OK")

@@ -12,16 +12,8 @@ services:
     environment:
       - TZ=Europe/Warsaw
       - WEBHOOK_URL=${WEBHOOK_URL}
-      # Model faster-whisper; nowy pobiera sie sam do /data/models przy pierwszym zadaniu.
-      # Do polskiego: large-v3-turbo (najlepszy kompromis, ~2,7x realtime),
-      # large-v3 (bez pomiaru: znacznie wolniejszy i wiecej RAM), medium (wolniejszy od turbo
-      # bez zysku jakosci), small (~2x szybszy, ale gubi nazwy wlasne).
-      # Unikaj wariantow *.en i distil-* — sa tylko po angielsku. Patrz BENCHMARKS.md.
-      # Gdy podanej nazwy nie da sie zaladowac, aplikacja bierze large-v3-turbo
-      # i pokazuje ostrzezenie w naglowku UI.
-      - MODEL=large-v3-turbo
+      # Model (Cohere Transcribe 2, 1,5 GB) pobiera sie sam do /data/models przy pierwszym zadaniu.
       # Zmierzone na Ryzen 5 7530U: wiecej watkow nie przyspiesza. Patrz BENCHMARKS.md.
       - CPU_THREADS=4
-      # Po tylu sekundach bezczynnosci model jest zwalniany z RAM.
-      - IDLE_UNLOAD_SECS=300
-    mem_limit: 3g
+    # Szczyt RAM rośnie z długością nagrania: 1,9 GB przy 2 min, 2,2 GB przy 32 min.
+    mem_limit: 4g

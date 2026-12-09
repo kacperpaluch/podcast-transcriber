@@ -1,16 +1,16 @@
 """Podcast Transcriber — URL audio wchodzi, transkrypt wychodzi na webhook n8n.
 
-Jeden proces: API + kolejka + model. Model ładuje się przy pierwszym zadaniu
-i jest zwalniany po okresie bezczynności, więc aplikacja czekająca na robotę
-zajmuje ~100 MB zamiast ~1,5 GB. Transkrypcje są sekwencyjne, bo wątek roboczy
-jest jeden — to gwarantuje stałe zużycie RAM niezależnie od długości kolejki.
+Jeden proces: API + kolejka. Transkrypcję robi Cohere Transcribe 2 (GGUF Q5_K)
+przez binarkę CrispASR uruchamianą osobno dla każdego zadania, więc aplikacja
+czekająca na robotę nie trzyma modelu w RAM. Transkrypcje są sekwencyjne, bo wątek
+roboczy jest jeden — to gwarantuje stałe zużycie RAM niezależnie od długości kolejki.
 """
-import gc
 import html
 import logging
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -25,11 +25,14 @@ DB_PATH = os.environ.get("DB_PATH", "/data/app.db")
 AUDIO_DIR = os.environ.get("AUDIO_DIR", "/data/audio")
 MODELS_DIR = os.environ.get("MODELS_DIR", "/data/models")
 TRANSCRIPTS_DIR = os.environ.get("TRANSCRIPTS_DIR", "/data/transcripts")
-DEFAULT_MODEL = "large-v3-turbo"
-MODEL = os.environ.get("MODEL", DEFAULT_MODEL)
+MODEL = "Cohere Transcribe 2"
+# Q5_K daje ten sam tekst co fp32 przy 1,5 GB — patrz BENCHMARKS.md. Rewizja przypięta.
+MODEL_URL = ("https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/"
+             "22225efed010d41d55c7b6e188111088fab07be4/cohere-transcribe-2-q5_k.gguf")
+MODEL_PATH = os.path.join(MODELS_DIR, "cohere-transcribe-2-q5_k.gguf")
+CRISPASR = os.environ.get("CRISPASR", "/opt/crispasr/crispasr")
 CPU_THREADS = int(os.environ.get("CPU_THREADS", "4"))
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
-IDLE_UNLOAD_SECS = int(os.environ.get("IDLE_UNLOAD_SECS", "300"))
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "3"))
 MAX_AUDIO_MB = int(os.environ.get("MAX_AUDIO_MB", "1000"))
 WEBHOOK_MAX_ATTEMPTS = int(os.environ.get("WEBHOOK_MAX_ATTEMPTS", "10"))
@@ -178,25 +181,23 @@ def pending_webhook():
             (WEBHOOK_MAX_ATTEMPTS, time.time())).fetchone()
 
 
-def transcribe(model, path: str, job_id: int, language):
-    segments, info = model.transcribe(
-        path, language=language, vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500}, beam_size=5)
+def transcribe(path: str, job_id: int, language):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                          "-of", "csv=p=0", path], capture_output=True, text=True).stdout.strip()
+    secs = int(float(out)) if out.replace(".", "", 1).isdigit() else None
     with db() as c:
-        c.execute("UPDATE jobs SET duration_seconds=?, language=? WHERE id=?",
-                  (int(info.duration or 0), info.language, job_id))
-    parts, saved_at = [], 0.0
-    for seg in segments:
-        parts.append(seg.text.strip())
-        if seg.end - saved_at >= 30:
-            saved_at = seg.end
-            with db() as c:
-                c.execute("UPDATE jobs SET progress_seconds=? WHERE id=?", (int(seg.end), job_id))
-    return "\n".join(parts)
+        c.execute("UPDATE jobs SET duration_seconds=? WHERE id=?", (secs, job_id))
+    r = subprocess.run([CRISPASR, "-m", MODEL_PATH, "-f", path, "-l", language or "auto",
+                        "-t", str(CPU_THREADS), "--transcript-mode", "clean", "-np"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"crispasr kod {r.returncode}: {r.stderr.strip()[-300:]}")
+    # CrispASR oddaje cały tekst naraz; zdanie na linię, żeby UI miał z czego robić akapity.
+    return "\n".join(re.split(r"(?<=[.?!…])\s+", r.stdout.strip()))
 
 
-def download(url: str, path: str):
-    limit = MAX_AUDIO_MB * 1024 * 1024
+def download(url: str, path: str, limit_mb: int = 0):
+    limit = (limit_mb or MAX_AUDIO_MB) * 1024 * 1024
     log.info("Pobieram %s", url)
     size = 0
     with httpx.stream("GET", url, follow_redirects=True, timeout=300) as r:
@@ -205,12 +206,12 @@ def download(url: str, path: str):
             for chunk in r.iter_bytes(chunk_size=65536):
                 size += len(chunk)
                 if size > limit:
-                    raise ValueError(f"plik przekracza MAX_AUDIO_MB={MAX_AUDIO_MB}")
+                    raise ValueError(f"plik przekracza {limit_mb or MAX_AUDIO_MB} MB")
                 f.write(chunk)
     log.info("Pobrano %.1f MB", size / 1_048_576)
 
 
-def process(model, job_id: int):
+def process(job_id: int):
     with db() as c:
         c.execute("UPDATE jobs SET status='running', attempts=attempts+1 WHERE id=?", (job_id,))
         row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -219,7 +220,7 @@ def process(model, job_id: int):
     try:  # obejmuje pobieranie, zeby zerwane polaczenie nie zostawialo ogona na dysku
         download(row["audio_url"], path)
         log.info("Transkrybuję zadanie %d", job_id)
-        text = transcribe(model, path, job_id, row["language"])
+        text = transcribe(path, job_id, row["language"])
     finally:
         if os.path.exists(path):
             os.remove(path)
@@ -230,35 +231,16 @@ def process(model, job_id: int):
     log.info("Gotowe: zadanie %d, %d znaków", job_id, len(text))
 
 
-model_note = ""  # niepusty, gdy MODEL z compose sie nie zaladowal; pokazywany w UI
-
-
-def load_model():
-    """Literowka w MODEL nie moze zatrzymac kolejki: wtedy laduje sie DEFAULT_MODEL,
-    a UI mowi o tym w naglowku. Kolejne zaladowanie (po zwolnieniu) znow probuje MODEL."""
-    global model_note
-    from faster_whisper import WhisperModel
-    for m in dict.fromkeys((MODEL, DEFAULT_MODEL)):
-        log.info("Ładuję model %s (int8, %d wątki)", m, CPU_THREADS)
-        try:
-            model = WhisperModel(m, device="cpu", compute_type="int8",
-                                 download_root=MODELS_DIR, cpu_threads=CPU_THREADS)
-        except Exception as e:
-            if m == DEFAULT_MODEL:
-                raise
-            log.exception("Nie mogę załadować modelu %s, przechodzę na %s", m, DEFAULT_MODEL)
-            why = str(e)[:200]
-            continue
-        model_note = "" if m == MODEL else \
-            f"MODEL={MODEL} się nie ładuje ({why}), używam {DEFAULT_MODEL}"
-        return model
+def ensure_model():
+    """GGUF pobiera się sam przy pierwszym zadaniu; .part chroni przed uciętym plikiem."""
+    if not os.path.exists(MODEL_PATH):
+        download(MODEL_URL, MODEL_PATH + ".part", limit_mb=4000)
+        os.replace(MODEL_PATH + ".part", MODEL_PATH)
 
 
 def worker():
-    """Model ładowany na żądanie i zwalniany po IDLE_UNLOAD_SECS bezczynności —
-    bezczynna aplikacja zajmuje ~100 MB zamiast ~1,5 GB. Ładowanie z cache
-    trwa ~3 s, więc przy serii odcinków płaci się za nie raz."""
-    model, idle_since = None, time.time()
+    """Model nie siedzi w pamięci między zadaniami: CrispASR startuje na każde zadanie
+    i mapuje GGUF z dysku (~1 s), więc bezczynna aplikacja zajmuje tyle co FastAPI."""
     while True:
         try:
             # Webhooki ida miedzy zadaniami, zeby dluga kolejka ich nie wstrzymywala.
@@ -269,24 +251,17 @@ def worker():
                 row = c.execute(
                     "SELECT id FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
             if not row:
-                if late:
-                    continue
-                if model is not None and time.time() - idle_since > IDLE_UNLOAD_SECS:
-                    log.info("Kolejka pusta — zwalniam model")
-                    model = None
-                    gc.collect()
-                time.sleep(5)
+                if not late:
+                    time.sleep(5)
                 continue
-            if model is None:
-                model = load_model()
+            ensure_model()
             try:
-                process(model, row["id"])
+                process(row["id"])
             except Exception as e:
                 log.exception("Zadanie %d nieudane", row["id"])
                 with db() as c:
                     c.execute("UPDATE jobs SET status='error', error=? WHERE id=?",
                               (str(e)[:500], row["id"]))
-            idle_since = time.time()
         except Exception:
             # Watek jest jedyny — blad bazy czy pobierania modelu nie moze go ubic.
             log.exception("Błąd pętli roboczej, ponawiam za 5 s")
@@ -377,8 +352,6 @@ h2{font-size:.8125rem;font-weight:600;color:var(--muted);margin:2.75rem 0 .75rem
 section:first-child h2{margin-top:0}
 p{margin:0}
 .current .title{font-size:1.125rem}
-.bar{height:4px;margin:1rem 0 .5rem;background:var(--soft);border-radius:2px;overflow:hidden}
-.bar span{display:block;height:100%;background:var(--accent)}
 .times{display:flex;justify-content:space-between;gap:1rem;font-size:.8125rem;color:var(--muted)}
 .list{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
 .list li{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;
@@ -443,14 +416,12 @@ BACK = ('<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="cur
 
 
 def page(title: str, body: str, live: bool, status: int = 200) -> HTMLResponse:
-    note = f'<p class="why warn">{html.escape(model_note)}</p>' if model_note else ""
     return HTMLResponse(
         f'<!doctype html><html lang=pl><meta charset=utf-8>'
         f'<meta name=viewport content="width=device-width,initial-scale=1">'
         f'<title>{html.escape(title)}</title><link rel=icon href="{ICON}"><style>{CSS}</style>'
         f'<div class=wrap><header><a class=brand href="/">Podcast Transcriber</a>'
-        f'<span class="meta">{html.escape(MODEL)} · CPU</span>'
-        f'{note}</header>'
+        f'<span class="meta">{html.escape(MODEL)} · CPU</span></header>'
         f'<main{" data-live" if live else ""}>{body}</main></div><script>{JS}</script>',
         status_code=status)
 
@@ -463,11 +434,6 @@ def when(ts: str) -> str:
     days = (datetime.now().astimezone().date() - t.date()).days
     day = "dziś" if days == 0 else "wczoraj" if days == 1 else f"{t.day} {MONTHS[t.month - 1]}"
     return f"{day}, {t:%H:%M}"
-
-
-def clock(s) -> str:
-    h, rest = divmod(int(s or 0), 3600)
-    return f"{h}:{rest // 60:02}:{rest % 60:02}" if h else f"{rest // 60}:{rest % 60:02}"
 
 
 def minutes(s) -> str:
@@ -506,11 +472,9 @@ def meta(*parts) -> str:
 def progress(r) -> str:
     if not r["duration_seconds"]:
         return '<p class="times"><span>Pobieranie pliku audio…</span></p>'
-    done, total = r["progress_seconds"] or 0, r["duration_seconds"]
-    pct = min(100 * done // total, 100)
-    return (f'<div class=bar role=progressbar aria-label="Postęp transkrypcji" aria-valuemin=0 '
-            f'aria-valuemax=100 aria-valuenow={pct}><span style="width:{pct}%"></span></div>'
-            f'<p class="times num"><span>{clock(done)} / {clock(total)}</span><span>{pct}%</span></p>')
+    # CrispASR oddaje tekst dopiero na końcu, więc nie ma czego pokazać na pasku.
+    return (f'<p class="times"><span>Transkrypcja nagrania {minutes(r["duration_seconds"])}. '
+            f'Tekst pojawi się w całości po zakończeniu.</span></p>')
 
 
 def link(r) -> str:
@@ -540,8 +504,7 @@ def index():
         now = (f'<div class=current>{link(cur)}<p class=meta>{meta(cur["feed_name"])}</p>'
                f'{progress(cur)}</div>')
     else:
-        now = (f'<p class=idle>Nic się teraz nie transkrybuje. Model zwalnia pamięć po '
-               f'{minutes(IDLE_UNLOAD_SECS)} bezczynności.</p>')
+        now = '<p class=idle>Nic się teraz nie transkrybuje.</p>'
     body = f'<section><h2>Teraz</h2>{now}</section>'
 
     if nxt:
@@ -561,9 +524,7 @@ def index():
                       f'</p>{why}</div><span class="st {cls}">{label}</span></li>')
         body += f'<section><h2>Zakończone</h2><ul class=list>{items}</ul></section>'
 
-    title = f'{100 * (cur["progress_seconds"] or 0) // cur["duration_seconds"]}% · ' \
-        if cur and cur["duration_seconds"] else ""
-    return page(f"{title}Podcast Transcriber", body, live=True)
+    return page("Podcast Transcriber", body, live=True)
 
 
 @app.get("/jobs/{job_id}", response_class=HTMLResponse)
@@ -610,7 +571,7 @@ def job_page(job_id: int):
             if audio.startswith(("http://", "https://")) else ""
         if text:
             lines = text.split("\n")
-            # shortcut: akapity co 6 segmentów whispera, nie po sensie; lepsze wymagałoby modelu.
+            # shortcut: akapity co 6 zdań, nie po sensie; lepsze wymagałoby modelu.
             paras = "".join(f'<p>{html.escape(" ".join(lines[i:i + 6]))}</p>'
                             for i in range(0, len(lines), 6))
             body += (f'<div class=actions><button type=button data-copy="#transcript">'
