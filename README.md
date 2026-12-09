@@ -16,7 +16,7 @@ n8n → POST /api/transcribe → kolejka SQLite → CrispASR → webhook z trans
 ## Wymagania
 
 - Docker z Compose v2
-- x86_64 lub ARM64, **4+ rdzenie**, ~2 GB wolnego RAM na czas transkrypcji
+- x86_64 lub ARM64, **4+ rdzenie**, ~2,5 GB wolnego RAM na czas transkrypcji (więcej przy bardzo długich nagraniach)
 - ~1,5 GB miejsca na model (pobiera się sam przy pierwszym zadaniu)
 
 ## Uruchomienie
