@@ -5,6 +5,7 @@ przez binarkę CrispASR uruchamianą osobno dla każdego zadania, więc aplikacj
 czekająca na robotę nie trzyma modelu w RAM. Transkrypcje są sekwencyjne, bo wątek
 roboczy jest jeden — to gwarantuje stałe zużycie RAM niezależnie od długości kolejki.
 """
+import glob
 import html
 import logging
 import os
@@ -32,6 +33,9 @@ MODEL_URL = ("https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/"
 MODEL_PATH = os.path.join(MODELS_DIR, "cohere-transcribe-2-q5_k.gguf")
 CRISPASR = os.environ.get("CRISPASR", "/opt/crispasr/crispasr")
 CPU_THREADS = int(os.environ.get("CPU_THREADS", "4"))
+# Zawieszona binarka zablokowałaby jedyny wątek; przy ~4,7× realtime to zapas na ~28 h nagrania.
+CRISPASR_TIMEOUT = 6 * 3600
+DOWNLOAD_RETRY_DELAY = 30
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "")
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "3"))
 MAX_AUDIO_MB = int(os.environ.get("MAX_AUDIO_MB", "1000"))
@@ -56,6 +60,9 @@ def init_db():
     os.makedirs(AUDIO_DIR, exist_ok=True)
     os.makedirs(MODELS_DIR, exist_ok=True)
     os.makedirs(TRANSCRIPTS_DIR, exist_ok=True)
+    # Ubity proces nie dochodzi do finally w process(), więc jego audio zostaje na dysku.
+    for path in glob.glob(os.path.join(AUDIO_DIR, "job_*.audio")):
+        os.remove(path)
     with db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS jobs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,7 +196,7 @@ def transcribe(path: str, job_id: int, language):
         c.execute("UPDATE jobs SET duration_seconds=? WHERE id=?", (secs, job_id))
     r = subprocess.run([CRISPASR, "-m", MODEL_PATH, "-f", path, "-l", language or "auto",
                         "-t", str(CPU_THREADS), "--transcript-mode", "clean", "-np"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=CRISPASR_TIMEOUT)
     if r.returncode:
         raise RuntimeError(f"crispasr kod {r.returncode}: {r.stderr.strip()[-300:]}")
     # CrispASR oddaje cały tekst naraz; zdanie na linię, żeby UI miał z czego robić akapity.
@@ -199,15 +206,25 @@ def transcribe(path: str, job_id: int, language):
 def download(url: str, path: str, limit_mb: int = 0):
     limit = (limit_mb or MAX_AUDIO_MB) * 1024 * 1024
     log.info("Pobieram %s", url)
-    size = 0
-    with httpx.stream("GET", url, follow_redirects=True, timeout=300) as r:
-        r.raise_for_status()
-        with open(path, "wb") as f:
-            for chunk in r.iter_bytes(chunk_size=65536):
-                size += len(chunk)
-                if size > limit:
-                    raise ValueError(f"plik przekracza {limit_mb or MAX_AUDIO_MB} MB")
-                f.write(chunk)
+    for left in (2, 1, 0):
+        size = 0
+        try:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=300) as r:
+                r.raise_for_status()
+                with open(path, "wb") as f:
+                    for chunk in r.iter_bytes(chunk_size=65536):
+                        size += len(chunk)
+                        if size > limit:
+                            raise ValueError(f"plik przekracza {limit_mb or MAX_AUDIO_MB} MB")
+                        f.write(chunk)
+            break
+        except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError,
+                httpx.HTTPStatusError) as e:
+            # 4xx nie naprawi się samo; sieć i 5xx zwykle tak, a n8n nie dowiaduje się o błędach.
+            if not left or (isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500):
+                raise
+            log.warning("Pobieranie nieudane (%s), ponowię za %d s", e, DOWNLOAD_RETRY_DELAY)
+            time.sleep(DOWNLOAD_RETRY_DELAY)
     log.info("Pobrano %.1f MB", size / 1_048_576)
 
 
@@ -243,16 +260,16 @@ def worker():
     i mapuje GGUF z dysku (~1 s), więc bezczynna aplikacja zajmuje tyle co FastAPI."""
     while True:
         try:
-            # Webhooki ida miedzy zadaniami, zeby dluga kolejka ich nie wstrzymywala.
+            # Najpierw wszystkie zalegle webhooki: po jednym na transkrypcje zaleglosci by nie malaly.
             late = pending_webhook()
             if late:
                 try_webhook(late["id"])
+                continue
             with db() as c:
                 row = c.execute(
                     "SELECT id FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
             if not row:
-                if not late:
-                    time.sleep(5)
+                time.sleep(5)
                 continue
             ensure_model()
             try:

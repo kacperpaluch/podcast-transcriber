@@ -29,6 +29,9 @@ WEBHOOK_URL=https://twoj-n8n/webhook/xxx docker compose up -d
 
 UI (lista ostatnich zadań) na `http://<host>:8130`.
 
+**UI i API nie mają autoryzacji**, a port jest wystawiony na wszystkich interfejsach hosta.
+Trzymaj aplikację w zaufanej sieci (LAN, VPN), nie wystawiaj jej wprost do internetu.
+
 Dane trzymane są w katalogu zamontowanym jako `/data` — baza `app.db`, gotowe
 transkrypty jako pliki `.txt` w `transcripts/`, pobrane audio w `audio/`
 (kasowane po transkrypcji) i cache modelu w `models/`.
@@ -112,7 +115,7 @@ Po zakończeniu transkrypcji aplikacja wysyła `POST` na `WEBHOOK_URL`:
 ```
 
 Nieudana wysyłka **nie blokuje kolejki** — kolejna próba jest zapisywana w bazie
-i podejmowana przez wątek roboczy, gdy nie ma nic do transkrybowania. Odstępy
+i podejmowana przez wątek roboczy między transkrypcjami, przed następnym zadaniem. Odstępy
 rosną: 5 s → 15 s → 30 s → 1 min → 2 min → 5 min → 15 min → 1 h, do
 `WEBHOOK_MAX_ATTEMPTS` prób. Dzięki temu restart n8n trwający godzinę nie gubi
 niczego.
@@ -138,8 +141,14 @@ w trakcie pracy ~2,2 GB. Plik modelu pobiera się sam do `models/` przy pierwszy
 zadaniu. Język bierze się z pola `language` zadania, a bez niego model wykrywa
 go sam (pole zostaje wtedy puste w odpowiedzi i webhooku).
 
+Pobieranie ma 3 próby co 30 s przy błędach sieci i odpowiedziach 5xx. Błąd 4xx albo
+za duży plik kończy zadanie od razu.
+
 Pobrany plik jest kasowany zawsze — także gdy pobieranie zerwie się w połowie
-albo transkrypcja rzuci wyjątkiem.
+albo transkrypcja rzuci wyjątkiem. Audio po ubitym procesie sprząta następny start.
+
+Transkrypcja trwająca ponad 6 godzin jest przerywana i kończy się błędem, żeby
+zawieszony CrispASR nie zablokował kolejki.
 
 Po restarcie zadania ze statusem `running` wracają do kolejki. Licznik `attempts`
 chroni przed pętlą: zadanie, które `MAX_ATTEMPTS` razy ubiło proces (np. przez

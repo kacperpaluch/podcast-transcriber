@@ -73,9 +73,20 @@ assert app.pending_webhook() is None
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+hits = []
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        hits.append(self.path)
+        n = hits.count(self.path)
+        if self.path in ("/404", "/503") or (self.path == "/flaky" and n == 1):
+            self.send_response(404 if self.path == "/404" else 503)
+            self.send_header("Content-Length", "0"); self.end_headers()
+            return
+        if self.path == "/flaky" and n == 2:  # polaczenie zerwane w polowie
+            self.send_response(200); self.send_header("Content-Length", "1000")
+            self.end_headers(); self.wfile.write(b"x" * 10)
+            return
         self.send_response(200); self.send_header("Content-Length", str(2 << 20))
         self.end_headers(); self.wfile.write(b"\0" * (2 << 20))
     def do_POST(self):
@@ -112,6 +123,17 @@ except ValueError:
 app.MAX_AUDIO_MB = 3
 app.download(base + "/big.mp3", audio)
 assert os.path.getsize(audio) == 2 << 20
+
+# 5xx i zerwane polaczenie sa ponawiane (plik od zera), 404 nie, a proby sie koncza.
+app.DOWNLOAD_RETRY_DELAY = 0
+app.download(base + "/flaky", audio)
+assert hits.count("/flaky") == 3 and os.path.getsize(audio) == 2 << 20
+for path, tries in (("/404", 1), ("/503", 3)):
+    try:
+        app.download(base + path, audio)
+        raise AssertionError(f"{path} musi byc bledem")
+    except app.httpx.HTTPStatusError:
+        assert hits.count(path) == tries, hits
 
 # Zadanie zakonczone bledem mozna zglosic ponownie; kazde inne daje 409.
 with app.db() as c:
@@ -202,5 +224,43 @@ try:
     raise AssertionError("blad crispasr musi przerwac zadanie")
 except RuntimeError as e:
     assert "model not found" in str(e)
+
+# Zawieszona binarka jest ubijana, zamiast blokowac jedyny watek na zawsze.
+import subprocess
+fake_bin("exec sleep 30")
+app.CRISPASR_TIMEOUT = 0.2
+try:
+    app.transcribe(audio, ui, "pl")
+    raise AssertionError("zawieszony crispasr musi przerwac zadanie")
+except subprocess.TimeoutExpired:
+    pass
+
+# Start sprzata audio po ubitym procesie i nie rusza innych plikow.
+for f in ("job_7.audio", ".gitkeep"):
+    open(os.path.join(app.AUDIO_DIR, f), "w").close()
+app.init_db()
+assert os.listdir(app.AUDIO_DIR) == [".gitkeep"], os.listdir(app.AUDIO_DIR)
+
+# Petla wysyla wszystkie zalegle webhooki przed kolejna transkrypcja.
+import time
+with app.db() as c:
+    c.execute("DELETE FROM jobs")
+    c.executemany("INSERT INTO jobs(id,audio_url,status) VALUES(?,'u',?)",
+                  [(1, "done"), (2, "done"), (3, "queued"), (4, "queued")])
+seen = []
+def step(kind, sql):
+    def run(i):
+        seen.append(f"{kind}{i}")
+        with app.db() as c:
+            c.execute(sql, (i,))
+    return run
+app.ensure_model = lambda: None
+app.process = step("T", "UPDATE jobs SET status='done' WHERE id=?")
+app.try_webhook = step("W", "UPDATE jobs SET webhook_ok=1 WHERE id=?")
+threading.Thread(target=app.worker, daemon=True).start()
+end = time.time() + 5
+while len(seen) < 6 and time.time() < end:
+    time.sleep(0.02)
+assert seen == ["W1", "W2", "T3", "W3", "T4", "W4"], seen
 
 print("OK")
